@@ -1,0 +1,10 @@
+{
+  "name": "Sakura Dusk",
+  "background": "#18141f",
+  "inactive": "#493d57",
+  "primary": "#f29ab2",
+  "secondary": "#c3a6ff",
+  "foreground": "#f4eaf2",
+  "muted": "#88778f",
+  "accent": "#ffc4d6"
+}
