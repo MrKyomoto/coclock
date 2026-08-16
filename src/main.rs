@@ -1,4 +1,5 @@
 mod app;
+mod audio;
 mod config;
 mod digits;
 mod layout;
@@ -16,6 +17,7 @@ use std::{
 };
 
 use app::{App, DisplayMode, parse_duration};
+use audio::AudioPlayer;
 use chrono::Local;
 use clap::Parser;
 use config::{Config, ConfigChange, ConfigStore};
@@ -82,6 +84,22 @@ struct Cli {
     /// Countdown preset, such as 5m, 90s, 01:30 or 1h30m.
     #[arg(long, value_parser = parse_duration)]
     countdown: Option<Duration>,
+
+    /// Pomodoro focus duration, such as 25m or 1500s.
+    #[arg(long, value_parser = parse_duration)]
+    pomodoro: Option<Duration>,
+
+    /// Pomodoro break duration, such as 5m or 300s.
+    #[arg(long, value_parser = parse_duration)]
+    pomodoro_break: Option<Duration>,
+
+    /// Enable Pomodoro notification sounds.
+    #[arg(long, conflicts_with = "no_sound")]
+    sound: bool,
+
+    /// Disable Pomodoro notification sounds.
+    #[arg(long, conflicts_with = "sound")]
+    no_sound: bool,
 
     /// Enable excerpts that mention the current time.
     #[arg(long, alias = "literary", conflicts_with = "no_literary_clock")]
@@ -210,6 +228,17 @@ fn apply_cli_overrides(settings: &mut Config, cli: &Cli) {
     if let Some(countdown) = cli.countdown {
         settings.countdown_seconds = countdown.as_secs();
     }
+    if let Some(pomodoro) = cli.pomodoro {
+        settings.pomodoro_seconds = pomodoro.as_secs();
+    }
+    if let Some(pomodoro_break) = cli.pomodoro_break {
+        settings.pomodoro_break_seconds = pomodoro_break.as_secs();
+    }
+    if cli.sound {
+        settings.sound_enabled = true;
+    } else if cli.no_sound {
+        settings.sound_enabled = false;
+    }
     if cli.literary_clock {
         settings.literary_clock = true;
     } else if cli.no_literary_clock {
@@ -273,6 +302,8 @@ fn run(
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
+    let mut audio = AudioPlayer::new(settings.sound_enabled);
+
     let now = Instant::now();
     let mut app = App::new(
         Local::now(),
@@ -289,18 +320,32 @@ fn run(
         settings.hand_thickness,
         settings.mode,
         Duration::from_secs(settings.countdown_seconds),
+        Duration::from_secs(settings.pomodoro_seconds),
+        Duration::from_secs(settings.pomodoro_break_seconds),
+        settings.sound_enabled,
     );
     let frame_time = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
 
     while !app.should_quit {
         let frame_started = Instant::now();
         app.tick(Local::now(), frame_started);
+        if app.take_todo_dirty() {
+            config_store
+                .sync(ConfigChange::Todos, &app)
+                .map_err(io::Error::other)?;
+        }
+        if let Some(cue) = app.take_sound_cue() {
+            audio.play(cue);
+        }
         terminal.draw(|frame| ui::render(frame, &app, frame_started))?;
 
         let timeout = frame_time.saturating_sub(frame_started.elapsed());
         if event::poll(timeout)? {
             let event = event::read()?;
             let change = handle_event(&mut app, event);
+            if change == ConfigChange::SoundEnabled {
+                audio.set_enabled(app.sound_enabled);
+            }
             config_store.sync(change, &app).map_err(io::Error::other)?;
         }
     }
@@ -318,11 +363,6 @@ fn handle_event(app: &mut App, event: Event) -> ConfigChange {
     else {
         return ConfigChange::None;
     };
-
-    if app.focus_mode {
-        app.focus_mode = false;
-        return ConfigChange::None;
-    }
 
     if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
         app.should_quit = true;
@@ -367,6 +407,10 @@ fn handle_event(app: &mut App, event: Event) -> ConfigChange {
         KeyCode::Char('t') => {
             app.cycle_theme();
             ConfigChange::Theme
+        }
+        KeyCode::Char('n') => {
+            app.toggle_sound();
+            ConfigChange::SoundEnabled
         }
         KeyCode::Char('l') => {
             app.literary.toggle();
@@ -413,7 +457,7 @@ fn handle_event(app: &mut App, event: Event) -> ConfigChange {
             ConfigChange::None
         }
         KeyCode::Char('c') => {
-            if app.todo.complete_preview() {
+            if app.todo.complete_preview(Local::now().fixed_offset()) {
                 ConfigChange::Todos
             } else {
                 ConfigChange::None
@@ -426,12 +470,13 @@ fn handle_event(app: &mut App, event: Event) -> ConfigChange {
         KeyCode::Char('1') => set_mode(app, DisplayMode::Clock, now),
         KeyCode::Char('2') => set_mode(app, DisplayMode::Stopwatch, now),
         KeyCode::Char('3') => set_mode(app, DisplayMode::Countdown, now),
+        KeyCode::Char('4') => set_mode(app, DisplayMode::Pomodoro, now),
         KeyCode::Char('r') => {
             app.reset_current_mode(now);
             ConfigChange::None
         }
         KeyCode::Char('z') => {
-            app.focus_mode = true;
+            app.focus_mode = !app.focus_mode;
             ConfigChange::None
         }
         KeyCode::Up | KeyCode::Char('+') | KeyCode::Char('=') => adjust_countdown(app, 1, now),
@@ -480,6 +525,10 @@ fn handle_todo_event(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> C
         };
     }
 
+    if !matches!(code, KeyCode::Char('d') | KeyCode::Delete) {
+        app.clear_todo_notice();
+    }
+
     match code {
         KeyCode::Char('x') | KeyCode::Esc => {
             app.todo_open = false;
@@ -487,6 +536,18 @@ fn handle_todo_event(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> C
         }
         KeyCode::Char('a') => {
             app.todo.begin_add();
+            ConfigChange::None
+        }
+        KeyCode::Char('f') => {
+            if app.start_pomodoro_for_selected(Instant::now()) {
+                app.todo_open = false;
+                ConfigChange::Mode
+            } else {
+                ConfigChange::None
+            }
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            app.todo.toggle_view();
             ConfigChange::None
         }
         KeyCode::Up | KeyCode::Char('k') => {
@@ -498,14 +559,14 @@ fn handle_todo_event(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> C
             ConfigChange::None
         }
         KeyCode::Char(' ') => {
-            if app.todo.toggle_selected() {
+            if app.todo.toggle_selected(Local::now().fixed_offset()) {
                 ConfigChange::Todos
             } else {
                 ConfigChange::None
             }
         }
         KeyCode::Char('d') | KeyCode::Delete => {
-            if app.todo.delete_selected() {
+            if app.delete_selected_todo() {
                 ConfigChange::Todos
             } else {
                 ConfigChange::None
@@ -568,19 +629,52 @@ mod tests {
             1,
             DisplayMode::Clock,
             Duration::from_secs(300),
+            Duration::from_secs(1500),
+            Duration::from_secs(300),
+            true,
         )
     }
 
     #[test]
-    fn any_key_leaves_focus_without_triggering_its_action() {
+    fn focus_mode_is_toggled_by_z_without_blocking_shortcuts() {
         let mut app = test_app();
-        app.focus_mode = true;
-        handle_event(
-            &mut app,
-            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+        let press = |app: &mut App, code| {
+            handle_event(app, Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        };
+
+        press(&mut app, KeyCode::Char('z'));
+        assert!(app.focus_mode);
+
+        assert_eq!(
+            press(&mut app, KeyCode::Char('w')),
+            ConfigChange::WorldClockEnabled
         );
+        assert!(app.world_clock.enabled);
+        assert!(app.focus_mode);
+
+        assert_eq!(
+            press(&mut app, KeyCode::Char('l')),
+            ConfigChange::LiteraryEnabled
+        );
+        assert!(app.literary.enabled);
+        assert!(app.focus_mode);
+
+        assert_eq!(
+            press(&mut app, KeyCode::Char('n')),
+            ConfigChange::SoundEnabled
+        );
+        assert!(!app.sound_enabled);
+        assert!(app.focus_mode);
+
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.todo_open);
+        assert!(app.focus_mode);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(!app.todo_open);
+        assert!(app.focus_mode);
+
+        press(&mut app, KeyCode::Char('z'));
         assert!(!app.focus_mode);
-        assert!(!app.should_quit);
     }
 
     #[test]
@@ -596,6 +690,11 @@ mod tests {
             Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)),
         );
         assert_eq!(app.mode, DisplayMode::Countdown);
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE)),
+        );
+        assert_eq!(app.mode, DisplayMode::Pomodoro);
     }
 
     #[test]
@@ -648,6 +747,11 @@ mod tests {
             "--renderer",
             "compact",
             "--hide-seconds",
+            "--pomodoro",
+            "45m",
+            "--pomodoro-break",
+            "10m",
+            "--no-sound",
         ])
         .expect("valid CLI");
         let mut settings = Config {
@@ -666,6 +770,9 @@ mod tests {
         assert!(settings.world_clock.enabled);
         assert_eq!(settings.layout.renderer, ClockRenderer::Compact);
         assert!(!settings.layout.show_seconds);
+        assert_eq!(settings.pomodoro_seconds, 45 * 60);
+        assert_eq!(settings.pomodoro_break_seconds, 10 * 60);
+        assert!(!settings.sound_enabled);
     }
 
     #[test]
@@ -704,6 +811,10 @@ mod tests {
         assert_eq!(app.todo.items()[0].text, "quit later");
         assert_eq!(press(&mut app, KeyCode::Char(' ')), ConfigChange::Todos);
         assert!(app.todo.items()[0].done);
+        assert!(app.todo.items()[0].completed_at.is_some());
+        assert_eq!(app.todo.visible_count(), 0);
+        assert_eq!(press(&mut app, KeyCode::Tab), ConfigChange::None);
+        assert_eq!(app.todo.visible_count(), 1);
         assert_eq!(press(&mut app, KeyCode::Char('d')), ConfigChange::Todos);
         assert!(app.todo.items().is_empty());
         press(&mut app, KeyCode::Char('x'));
@@ -725,6 +836,28 @@ mod tests {
         );
         assert_eq!(change, ConfigChange::Todos);
         assert!(app.todo.items()[0].done);
+        assert!(app.todo.items()[0].completed_at.is_some());
         assert!(app.todo.preview_item().is_none());
+    }
+
+    #[test]
+    fn todo_focus_shortcut_starts_a_bound_pomodoro() {
+        let mut app = test_app();
+        app.todo.begin_add();
+        for character in "focus task".chars() {
+            app.todo.push_char(character);
+        }
+        assert!(app.todo.submit_add());
+        app.todo_open = true;
+
+        let change = handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+        );
+        assert_eq!(change, ConfigChange::Mode);
+        assert_eq!(app.mode, DisplayMode::Pomodoro);
+        assert_eq!(app.pomodoro_task_text(), Some("focus task"));
+        assert!(!app.todo_open);
+        assert!(!app.paused);
     }
 }

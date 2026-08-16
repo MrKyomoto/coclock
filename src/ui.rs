@@ -17,6 +17,7 @@ use crate::{
     layout::{ClockRenderer, DigitSpacing},
     literary::{LiteraryPosition, LiterarySelection},
     theme::{Rgb, ThemePalette},
+    todo::TodoView,
     world::WorldClockPosition,
 };
 
@@ -70,26 +71,25 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant) {
 
     if app.focus_mode {
         render_clock_and_panels(frame, area, app, now, theme, literary, true);
-        return;
+    } else {
+        if area.width < 32 || area.height < 10 {
+            render_too_small(frame, area, theme);
+            return;
+        }
+
+        let [header, content_area, footer] = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(6),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+
+        render_header(frame, header, app, theme);
+        render_clock_and_panels(frame, content_area, app, now, theme, literary, false);
+        render_footer(frame, footer, app, theme);
     }
-
-    if area.width < 32 || area.height < 10 {
-        render_too_small(frame, area, theme);
-        return;
-    }
-
-    let [header, content_area, footer] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(6),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-
-    render_header(frame, header, app, theme);
-    render_clock_and_panels(frame, content_area, app, now, theme, literary, false);
-    render_footer(frame, footer, app, theme);
 
     if app.todo_open {
         render_todo_panel(frame, area, app, theme);
@@ -376,6 +376,14 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             "Preset {}  ·  ←/→ select digit  ·  ↑/↓ change value",
             app.countdown_preset_text()
         ),
+        DisplayMode::Pomodoro => format!(
+            "{}  ·  focus {} / break {}  ·  {}  ·  sound:{}",
+            app.pomodoro_phase().label(),
+            app.pomodoro_duration_text(),
+            app.pomodoro_break_duration_text(),
+            app.pomodoro_task_text().unwrap_or("no TODO bound"),
+            if app.sound_enabled { "on" } else { "off" }
+        ),
     };
     let detail = TextLine::from(Span::styled(detail, Style::default().fg(theme.foreground)));
     frame.render_widget(
@@ -537,6 +545,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             DisplayMode::Countdown => {
                 "q quit  space start/pause  ←/→ select  ↑/↓ ±1  x todo  c done  ? help"
             }
+            DisplayMode::Pomodoro => {
+                "q quit  space pause/resume  r reset  x todo  c done  n sound  z focus  ? help"
+            }
         }
     } else if area.width >= 62 {
         "q quit · space start/pause · x todo · c done · m mode · ? help"
@@ -574,7 +585,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 
 fn render_todo_panel(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let popup = centered_rect(
-        72.min(area.width.saturating_sub(2)),
+        80.min(area.width.saturating_sub(2)),
         18.min(area.height.saturating_sub(2)),
         area,
     );
@@ -584,18 +595,26 @@ fn render_todo_panel(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     let reserved_rows = if editing { 4 } else { 3 };
     let capacity = usize::from(popup.height.saturating_sub(reserved_rows + 2)).max(1);
     let selected = app.todo.selected();
-    let start = selected.saturating_add(1).saturating_sub(capacity);
-    let end = (start + capacity).min(app.todo.items().len());
+    let visible: Vec<_> = app.todo.visible_items().collect();
+    let selected_position = visible
+        .iter()
+        .position(|(index, _)| *index == selected)
+        .unwrap_or(0);
+    let start = selected_position.saturating_add(1).saturating_sub(capacity);
+    let end = (start + capacity).min(visible.len());
     let mut lines = Vec::new();
 
-    if app.todo.items().is_empty() {
+    if visible.is_empty() {
+        let message = match app.todo.view() {
+            TodoView::Active => "No active tasks — press a to add one.",
+            TodoView::Archive => "Archive is empty — completed tasks appear here.",
+        };
         lines.push(TextLine::from(Span::styled(
-            "No tasks yet — press a to add one.",
+            message,
             Style::default().fg(theme.muted),
         )));
     } else {
-        for (index, item) in app.todo.items()[start..end].iter().enumerate() {
-            let absolute_index = start + index;
+        for (absolute_index, item) in visible[start..end].iter().copied() {
             let marker = if absolute_index == selected {
                 "›"
             } else {
@@ -613,14 +632,31 @@ fn render_todo_panel(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             } else {
                 Style::default().fg(theme.foreground)
             };
-            lines.push(TextLine::from(vec![
+            let mut item_spans = vec![
                 Span::styled(format!("{marker} "), Style::default().fg(theme.accent)),
                 Span::styled(
                     format!("{checkbox} "),
                     Style::default().fg(if item.done { theme.muted } else { theme.accent }),
                 ),
                 Span::styled(&item.text, text_style),
-            ]));
+            ];
+            if item.pomodoros > 0 {
+                item_spans.push(Span::styled(
+                    format!("  ·  {} pom", item.pomodoros),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            if app.todo.view() == TodoView::Archive {
+                item_spans.push(Span::styled(
+                    format!(
+                        "  ·  done {}",
+                        item.completed_at_label()
+                            .unwrap_or_else(|| "time unavailable".to_owned())
+                    ),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            lines.push(TextLine::from(item_spans));
         }
     }
 
@@ -637,9 +673,24 @@ fn render_todo_panel(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             "Enter save  ·  Esc cancel  ·  maximum 80 characters",
             Style::default().fg(theme.muted),
         )));
-    } else {
+    } else if let Some(notice) = app.todo_notice() {
         lines.push(TextLine::from(Span::styled(
-            "a add  ·  ↑/↓ or j/k select  ·  Space toggle  ·  d delete  ·  x close",
+            notice,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        let controls = match app.todo.view() {
+            TodoView::Active => {
+                "a add · f focus · Tab archive · ↑/↓ move · Space done · d delete · x close"
+            }
+            TodoView::Archive => {
+                "a add · Tab active · ↑/↓ move · Space restore · d delete · x close"
+            }
+        };
+        lines.push(TextLine::from(Span::styled(
+            controls,
             Style::default().fg(theme.muted),
         )));
     }
@@ -652,7 +703,11 @@ fn render_todo_panel(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(theme.face))
                     .title(Span::styled(
-                        format!(" TODO · {} ", app.todo.items().len()),
+                        format!(
+                            " TODO · {} {} ",
+                            app.todo.view().label(),
+                            app.todo.visible_count()
+                        ),
                         Style::default()
                             .fg(theme.accent)
                             .add_modifier(Modifier::BOLD),
@@ -679,8 +734,8 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         )),
         TextLine::from(""),
         help_line(
-            "m / 1-3",
-            "cycle / select clock, stopwatch, countdown",
+            "m / 1-4",
+            "cycle / select clock, stopwatch, countdown, pomodoro",
             theme,
         ),
         help_line("space", "pause / resume the active mode", theme),
@@ -691,8 +746,10 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             theme,
         ),
         help_line("r", "reset timer / replay clock choreography", theme),
-        help_line("z", "focus mode; any key restores the UI", theme),
+        help_line("n", "toggle Pomodoro notification sounds", theme),
+        help_line("z", "toggle focus mode; shortcuts remain active", theme),
         help_line("x", "open the persistent TODO panel", theme),
+        help_line("Tab", "TODO panel: switch active / archive", theme),
         help_line("c", "complete the TODO shown on the main screen", theme),
         help_line("a", "toggle hand animation", theme),
         help_line("b", "cycle Braille hand thickness (1-5)", theme),
@@ -898,6 +955,9 @@ mod tests {
             1,
             DisplayMode::Clock,
             std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(1500),
+            std::time::Duration::from_secs(300),
+            true,
         );
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("test terminal");
         terminal
@@ -920,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_mode_hides_all_chrome() {
+    fn focus_mode_hides_chrome_but_still_renders_the_todo_panel() {
         use chrono::TimeZone;
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -944,8 +1004,12 @@ mod tests {
             1,
             DisplayMode::Clock,
             std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(1500),
+            std::time::Duration::from_secs(300),
+            true,
         );
         app.focus_mode = true;
+        app.todo_open = true;
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("test terminal");
         terminal
             .draw(|frame| render(frame, &app, now))
@@ -959,6 +1023,8 @@ mod tests {
             .collect();
         assert!(!symbols.contains("COCLOCK"));
         assert!(!symbols.contains("quit"));
+        assert!(symbols.contains("No active tasks"));
+        assert!(symbols.contains("x close"));
         assert!(
             symbols
                 .chars()
@@ -1005,6 +1071,9 @@ mod tests {
             1,
             DisplayMode::Clock,
             std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(1500),
+            std::time::Duration::from_secs(300),
+            true,
         );
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("test terminal");
         terminal
@@ -1065,6 +1134,9 @@ mod tests {
             1,
             DisplayMode::Clock,
             std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(1500),
+            std::time::Duration::from_secs(300),
+            true,
         );
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("test terminal");
         terminal
@@ -1114,6 +1186,9 @@ mod tests {
             1,
             DisplayMode::Clock,
             std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(1500),
+            std::time::Duration::from_secs(300),
+            true,
         );
         let mut terminal = Terminal::new(TestBackend::new(140, 24)).expect("test terminal");
         terminal
@@ -1162,6 +1237,9 @@ mod tests {
             1,
             DisplayMode::Clock,
             std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(1500),
+            std::time::Duration::from_secs(300),
+            true,
         );
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("test terminal");
         terminal
@@ -1198,10 +1276,14 @@ mod tests {
             crate::todo::TodoItem {
                 text: "write documentation".into(),
                 done: true,
+                pomodoros: 2,
+                completed_at: Some("2026-08-15T11:20:30+08:00".into()),
             },
             crate::todo::TodoItem {
                 text: "publish release".into(),
                 done: false,
+                pomodoros: 0,
+                completed_at: None,
             },
         ])
         .unwrap();
@@ -1220,6 +1302,9 @@ mod tests {
             1,
             DisplayMode::Clock,
             std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(1500),
+            std::time::Duration::from_secs(300),
+            true,
         );
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test terminal");
         terminal
@@ -1246,12 +1331,31 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(symbols.contains("TODO · 2"));
-        assert!(symbols.contains("[x] write documentation"));
+        assert!(symbols.contains("TODO · ACTIVE 1"));
+        assert!(symbols.contains("[ ] publish release"));
+        assert!(!symbols.contains("write documentation"));
+
+        app.todo.toggle_view();
+        terminal
+            .draw(|frame| render(frame, &app, now))
+            .expect("render succeeds");
+        let archive_symbols: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(archive_symbols.contains("TODO · ARCHIVE 1"));
+        assert!(archive_symbols.contains("[x] write documentation"));
+        assert!(archive_symbols.contains("2 pom"));
+        assert!(archive_symbols.contains("2026-08-15 11:20:30"));
 
         app.todo_open = false;
-        app.todo.move_selection(1);
-        assert!(app.todo.toggle_selected());
+        app.todo.toggle_view();
+        assert!(app.todo.toggle_selected(
+            chrono::DateTime::parse_from_rfc3339("2026-08-15T12:34:56+08:00").unwrap()
+        ));
         terminal
             .draw(|frame| render(frame, &app, now))
             .expect("render succeeds");
@@ -1263,5 +1367,75 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(!completed_symbols.contains("remaining"));
+    }
+
+    #[test]
+    fn bound_pomodoro_shows_the_focused_todo_on_the_main_screen() {
+        use chrono::TimeZone;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let wall_time = chrono::Local
+            .with_ymd_and_hms(2026, 8, 16, 9, 0, 0)
+            .single()
+            .expect("valid local time");
+        let now = Instant::now();
+        let todos = crate::todo::TodoList::from_items(vec![crate::todo::TodoItem {
+            text: "finish pomodoro feature".into(),
+            done: false,
+            pomodoros: 0,
+            completed_at: None,
+        }])
+        .unwrap();
+        let mut app = App::new(
+            wall_time,
+            now,
+            ThemeId::TokyoNight,
+            None,
+            false,
+            crate::literary::LiteraryClock::disabled(),
+            crate::world::WorldClock::disabled(),
+            crate::layout::DisplayLayout::default(),
+            todos,
+            false,
+            false,
+            1,
+            DisplayMode::Clock,
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(1500),
+            std::time::Duration::from_secs(300),
+            true,
+        );
+        assert!(app.start_pomodoro_for_selected(now));
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, &app, now))
+            .expect("render succeeds");
+        let symbols: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(symbols.contains("POMODORO"));
+        assert!(symbols.contains("FOCUS"));
+        assert!(symbols.contains("focus 00:25:00 / break 00:05:00"));
+        assert!(symbols.contains("finish pomodoro feature"));
+        assert!(symbols.contains("00:25:00"));
+
+        app.todo_open = true;
+        assert!(!app.delete_selected_todo());
+        terminal
+            .draw(|frame| render(frame, &app, now))
+            .expect("render succeeds");
+        let notice_symbols: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(notice_symbols.contains("Running Pomodoro protects this task"));
+        assert!(notice_symbols.contains("Space pause, then delete"));
     }
 }

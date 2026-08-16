@@ -27,6 +27,9 @@ pub struct Config {
     pub use_custom_theme: bool,
     pub mode: DisplayMode,
     pub countdown_seconds: u64,
+    pub pomodoro_seconds: u64,
+    pub pomodoro_break_seconds: u64,
+    pub sound_enabled: bool,
     pub literary_clock: bool,
     pub literary_position: LiteraryPosition,
     pub literary_refresh_seconds: u64,
@@ -48,6 +51,9 @@ impl Default for Config {
             use_custom_theme: false,
             mode: DisplayMode::Clock,
             countdown_seconds: 5 * 60,
+            pomodoro_seconds: 25 * 60,
+            pomodoro_break_seconds: 5 * 60,
+            sound_enabled: true,
             literary_clock: false,
             literary_position: LiteraryPosition::Bottom,
             literary_refresh_seconds: 30,
@@ -67,6 +73,12 @@ impl Config {
         }
         if self.countdown_seconds > MAX_TIMER_SECONDS {
             return Err("'countdown_seconds' cannot exceed 359999 (99:59:59)".into());
+        }
+        if self.pomodoro_seconds == 0 || self.pomodoro_seconds > MAX_TIMER_SECONDS {
+            return Err("'pomodoro_seconds' must be between 1 and 359999".into());
+        }
+        if self.pomodoro_break_seconds == 0 || self.pomodoro_break_seconds > MAX_TIMER_SECONDS {
+            return Err("'pomodoro_break_seconds' must be between 1 and 359999".into());
         }
         if self.literary_refresh_seconds == 0 || self.literary_refresh_seconds > MAX_TIMER_SECONDS {
             return Err("'literary_refresh_seconds' must be between 1 and 359999".into());
@@ -97,6 +109,7 @@ pub enum ConfigChange {
     Theme,
     Mode,
     Countdown,
+    SoundEnabled,
     LiteraryEnabled,
     LiteraryPosition,
     LiteraryRefresh,
@@ -191,6 +204,7 @@ impl ConfigStore {
             ConfigChange::Countdown => {
                 next.countdown_seconds = app.countdown_preset().as_secs();
             }
+            ConfigChange::SoundEnabled => next.sound_enabled = app.sound_enabled,
             ConfigChange::LiteraryEnabled => {
                 next.literary_clock = app.literary.enabled;
                 next.literary_source = self.runtime_literary_source.clone();
@@ -330,6 +344,9 @@ mod tests {
         assert_eq!(config.hand_thickness, 4);
         assert_eq!(config.theme, ThemeId::TokyoNight);
         assert_eq!(config.countdown_seconds, 300);
+        assert_eq!(config.pomodoro_seconds, 1500);
+        assert_eq!(config.pomodoro_break_seconds, 300);
+        assert!(config.sound_enabled);
         assert!(config.animation);
     }
 
@@ -343,6 +360,17 @@ mod tests {
         config.hand_thickness = 1;
         config.use_custom_theme = true;
         assert!(config.validate().unwrap_err().contains("theme_file"));
+        config.use_custom_theme = false;
+        config.pomodoro_seconds = 0;
+        assert!(config.validate().unwrap_err().contains("pomodoro_seconds"));
+        config.pomodoro_seconds = 1500;
+        config.pomodoro_break_seconds = 0;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("pomodoro_break_seconds")
+        );
     }
 
     #[test]
@@ -363,6 +391,9 @@ mod tests {
             .with_ymd_and_hms(2026, 8, 15, 12, 34, 56)
             .single()
             .expect("valid local time");
+        let completed_at = wall_time.fixed_offset();
+        let expected_completed_at =
+            completed_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
         let mut app = App::new(
             wall_time,
             Instant::now(),
@@ -378,6 +409,9 @@ mod tests {
             1,
             DisplayMode::Clock,
             Duration::from_secs(300),
+            Duration::from_secs(1500),
+            Duration::from_secs(300),
+            true,
         );
         app.cycle_hand_thickness();
         store
@@ -391,11 +425,16 @@ mod tests {
         store
             .sync(ConfigChange::LayoutSeconds, &app)
             .expect("layout setting is saved");
+        app.toggle_sound();
+        store
+            .sync(ConfigChange::SoundEnabled, &app)
+            .expect("sound setting is saved");
         app.todo.begin_add();
         for character in "remember me".chars() {
             app.todo.push_char(character);
         }
         assert!(app.todo.submit_add());
+        assert!(app.todo.complete_preview(completed_at));
         store
             .sync(ConfigChange::Todos, &app)
             .expect("TODO list is saved");
@@ -403,7 +442,13 @@ mod tests {
         assert_eq!(reloaded.config().hand_thickness, 2);
         assert!(reloaded.config().world_clock.enabled);
         assert!(!reloaded.config().layout.show_seconds);
+        assert!(!reloaded.config().sound_enabled);
         assert_eq!(reloaded.config().todos[0].text, "remember me");
+        assert!(reloaded.config().todos[0].done);
+        assert_eq!(
+            reloaded.config().todos[0].completed_at.as_deref(),
+            Some(expected_completed_at.as_str())
+        );
         fs::remove_dir_all(directory).expect("temporary config is removed");
     }
 }

@@ -5,6 +5,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    audio::SoundCue,
     digits::{Pose, poses_for_time},
     layout::DisplayLayout,
     literary::LiteraryClock,
@@ -28,6 +29,7 @@ pub enum DisplayMode {
     Clock,
     Stopwatch,
     Countdown,
+    Pomodoro,
 }
 
 impl DisplayMode {
@@ -35,7 +37,8 @@ impl DisplayMode {
         match self {
             Self::Clock => Self::Stopwatch,
             Self::Stopwatch => Self::Countdown,
-            Self::Countdown => Self::Clock,
+            Self::Countdown => Self::Pomodoro,
+            Self::Pomodoro => Self::Clock,
         }
     }
 
@@ -44,6 +47,25 @@ impl DisplayMode {
             Self::Clock => "CLOCK",
             Self::Stopwatch => "STOPWATCH",
             Self::Countdown => "COUNTDOWN",
+            Self::Pomodoro => "POMODORO",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PomodoroPhase {
+    #[default]
+    Focus,
+    Break,
+    Finished,
+}
+
+impl PomodoroPhase {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Focus => "FOCUS",
+            Self::Break => "BREAK",
+            Self::Finished => "COMPLETE",
         }
     }
 }
@@ -80,6 +102,7 @@ pub struct App {
     pub animate: bool,
     pub twelve_hour: bool,
     pub hand_thickness: u8,
+    pub sound_enabled: bool,
     pub theme: ThemeId,
     pub mode: DisplayMode,
     pub literary: LiteraryClock,
@@ -87,6 +110,7 @@ pub struct App {
     pub layout: DisplayLayout,
     pub todo_open: bool,
     pub todo: TodoList,
+    todo_notice: Option<&'static str>,
     custom_theme: Option<CustomTheme>,
     custom_theme_active: bool,
     wall_time: DateTime<Local>,
@@ -94,6 +118,13 @@ pub struct App {
     countdown_preset: Duration,
     countdown_remaining: Duration,
     countdown_cursor: usize,
+    pomodoro_duration: Duration,
+    pomodoro_break_duration: Duration,
+    pomodoro_remaining: Duration,
+    pomodoro_phase: PomodoroPhase,
+    pomodoro_task: Option<usize>,
+    pending_sound: Option<SoundCue>,
+    todo_dirty: bool,
     timer_started: Instant,
     countdown_finished: bool,
     digits: [u8; 6],
@@ -119,8 +150,13 @@ impl App {
         hand_thickness: u8,
         mode: DisplayMode,
         countdown_preset: Duration,
+        pomodoro_duration: Duration,
+        pomodoro_break_duration: Duration,
+        sound_enabled: bool,
     ) -> Self {
         let countdown_preset = capped_duration(countdown_preset);
+        let pomodoro_duration = capped_duration(pomodoro_duration);
+        let pomodoro_break_duration = capped_duration(pomodoro_break_duration);
         let digits = match mode {
             DisplayMode::Clock => digits_for_hms(
                 wall_time.hour(),
@@ -130,6 +166,7 @@ impl App {
             ),
             DisplayMode::Stopwatch => digits_for_duration(Duration::ZERO),
             DisplayMode::Countdown => digits_for_duration(countdown_preset),
+            DisplayMode::Pomodoro => digits_for_duration(pomodoro_duration),
         };
         let target = poses_for_time(digits);
         let mut motions = [Motion::at([0.0, 0.0]); CLOCK_COUNT];
@@ -159,6 +196,7 @@ impl App {
             animate,
             twelve_hour,
             hand_thickness: hand_thickness.clamp(MIN_HAND_THICKNESS, MAX_HAND_THICKNESS),
+            sound_enabled,
             theme,
             mode,
             literary,
@@ -166,6 +204,7 @@ impl App {
             layout,
             todo_open: false,
             todo,
+            todo_notice: None,
             custom_theme,
             custom_theme_active,
             wall_time,
@@ -174,6 +213,13 @@ impl App {
             countdown_remaining: countdown_preset,
             // Preserve the old ±1 minute default while exposing all six places.
             countdown_cursor: 3,
+            pomodoro_duration,
+            pomodoro_break_duration,
+            pomodoro_remaining: pomodoro_duration,
+            pomodoro_phase: PomodoroPhase::Focus,
+            pomodoro_task: None,
+            pending_sound: None,
+            todo_dirty: false,
             timer_started: now,
             countdown_finished: false,
             digits,
@@ -199,6 +245,10 @@ impl App {
                     self.countdown_finished = true;
                     self.paused = true;
                 }
+                digits_for_duration(remaining)
+            }
+            DisplayMode::Pomodoro => {
+                let remaining = self.advance_pomodoro(now);
                 digits_for_duration(remaining)
             }
         };
@@ -240,6 +290,27 @@ impl App {
                     self.paused = true;
                 }
             }
+            DisplayMode::Pomodoro => {
+                if self.paused {
+                    if self.pomodoro_phase == PomodoroPhase::Finished {
+                        self.pomodoro_phase = PomodoroPhase::Focus;
+                        self.pomodoro_remaining = self.pomodoro_duration;
+                    }
+                    let starts_focus = self.pomodoro_phase == PomodoroPhase::Focus
+                        && self.pomodoro_remaining == self.pomodoro_duration;
+                    if !self.pomodoro_remaining.is_zero() {
+                        self.countdown_finished = false;
+                        self.timer_started = now;
+                        self.paused = false;
+                        if starts_focus {
+                            self.pending_sound = Some(SoundCue::Start);
+                        }
+                    }
+                } else {
+                    self.pomodoro_remaining = self.current_pomodoro(now);
+                    self.paused = true;
+                }
+            }
         }
     }
 
@@ -250,7 +321,8 @@ impl App {
         self.freeze_timer(now);
         self.mode = mode;
         self.paused = mode != DisplayMode::Clock;
-        self.countdown_finished = false;
+        self.countdown_finished =
+            mode == DisplayMode::Pomodoro && self.pomodoro_phase == PomodoroPhase::Finished;
         self.refresh_display(now);
     }
 
@@ -274,7 +346,96 @@ impl App {
                 self.timer_started = now;
                 self.refresh_display(now);
             }
+            DisplayMode::Pomodoro => {
+                self.pomodoro_phase = PomodoroPhase::Focus;
+                self.pomodoro_remaining = self.pomodoro_duration;
+                self.countdown_finished = false;
+                self.paused = true;
+                self.timer_started = now;
+                self.refresh_display(now);
+            }
         }
+    }
+
+    pub fn start_pomodoro_for_selected(&mut self, now: Instant) -> bool {
+        let index = self.todo.selected();
+        let Some(item) = self.todo.selected_item() else {
+            return false;
+        };
+        if item.done || self.pomodoro_duration.is_zero() {
+            return false;
+        }
+        self.freeze_timer(now);
+        self.mode = DisplayMode::Pomodoro;
+        self.pomodoro_task = Some(index);
+        self.pomodoro_phase = PomodoroPhase::Focus;
+        self.pomodoro_remaining = self.pomodoro_duration;
+        self.countdown_finished = false;
+        self.timer_started = now;
+        self.paused = false;
+        self.pending_sound = Some(SoundCue::Start);
+        self.refresh_display(now);
+        true
+    }
+
+    pub fn delete_selected_todo(&mut self) -> bool {
+        let selected = self.todo.selected();
+        if self.pomodoro_task == Some(selected) {
+            if self.mode == DisplayMode::Pomodoro && !self.paused && !self.countdown_finished {
+                self.todo_notice =
+                    Some("Running Pomodoro protects this task · x close, Space pause, then delete");
+                return false;
+            }
+            self.pomodoro_task = None;
+        }
+        if !self.todo.delete_selected() {
+            return false;
+        }
+        self.todo_notice = None;
+        if let Some(index) = &mut self.pomodoro_task
+            && selected < *index
+        {
+            *index -= 1;
+        }
+        true
+    }
+
+    pub const fn todo_notice(&self) -> Option<&'static str> {
+        self.todo_notice
+    }
+
+    pub fn clear_todo_notice(&mut self) {
+        self.todo_notice = None;
+    }
+
+    pub fn pomodoro_task_text(&self) -> Option<&str> {
+        self.pomodoro_task
+            .and_then(|index| self.todo.items().get(index))
+            .map(|item| item.text.as_str())
+    }
+
+    pub fn pomodoro_duration_text(&self) -> String {
+        format_duration(self.pomodoro_duration)
+    }
+
+    pub fn pomodoro_break_duration_text(&self) -> String {
+        format_duration(self.pomodoro_break_duration)
+    }
+
+    pub const fn pomodoro_phase(&self) -> PomodoroPhase {
+        self.pomodoro_phase
+    }
+
+    pub fn take_sound_cue(&mut self) -> Option<SoundCue> {
+        self.pending_sound.take()
+    }
+
+    pub fn toggle_sound(&mut self) {
+        self.sound_enabled = !self.sound_enabled;
+    }
+
+    pub fn take_todo_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.todo_dirty)
     }
 
     pub fn move_countdown_cursor(&mut self, direction: i8) {
@@ -422,6 +583,14 @@ impl App {
     }
 
     pub const fn status_label(&self) -> &'static str {
+        if let DisplayMode::Pomodoro = self.mode {
+            return match (self.pomodoro_phase, self.paused) {
+                (PomodoroPhase::Finished, _) => "COMPLETE",
+                (PomodoroPhase::Break, false) => "BREAK",
+                (_, true) => "READY",
+                (PomodoroPhase::Focus, false) => "FOCUS",
+            };
+        }
         match (self.mode, self.paused, self.countdown_finished) {
             (DisplayMode::Clock, true, _) => "PAUSED",
             (DisplayMode::Clock, false, _) => "LIVE",
@@ -467,6 +636,46 @@ impl App {
         }
     }
 
+    fn current_pomodoro(&self, now: Instant) -> Duration {
+        if self.mode == DisplayMode::Pomodoro && !self.paused {
+            self.pomodoro_remaining
+                .saturating_sub(now.saturating_duration_since(self.timer_started))
+        } else {
+            self.pomodoro_remaining
+        }
+    }
+
+    fn advance_pomodoro(&mut self, now: Instant) -> Duration {
+        let remaining = self.current_pomodoro(now);
+        if !remaining.is_zero() {
+            return remaining;
+        }
+
+        self.pomodoro_remaining = Duration::ZERO;
+        match self.pomodoro_phase {
+            PomodoroPhase::Focus => {
+                if let Some(index) = self.pomodoro_task
+                    && self.todo.record_pomodoro(index)
+                {
+                    self.todo_dirty = true;
+                }
+                self.pomodoro_phase = PomodoroPhase::Break;
+                self.pomodoro_remaining = self.pomodoro_break_duration;
+                self.timer_started = now;
+                self.pending_sound = Some(SoundCue::Break);
+                self.pomodoro_remaining
+            }
+            PomodoroPhase::Break => {
+                self.pomodoro_phase = PomodoroPhase::Finished;
+                self.countdown_finished = true;
+                self.paused = true;
+                self.pending_sound = Some(SoundCue::Finish);
+                Duration::ZERO
+            }
+            PomodoroPhase::Finished => Duration::ZERO,
+        }
+    }
+
     fn freeze_timer(&mut self, now: Instant) {
         if self.paused {
             return;
@@ -474,6 +683,7 @@ impl App {
         match self.mode {
             DisplayMode::Stopwatch => self.stopwatch_elapsed = self.current_stopwatch(now),
             DisplayMode::Countdown => self.countdown_remaining = self.current_countdown(now),
+            DisplayMode::Pomodoro => self.pomodoro_remaining = self.current_pomodoro(now),
             DisplayMode::Clock => {}
         }
     }
@@ -483,6 +693,7 @@ impl App {
             DisplayMode::Clock => self.clock_digits(),
             DisplayMode::Stopwatch => digits_for_duration(self.current_stopwatch(now)),
             DisplayMode::Countdown => digits_for_duration(self.current_countdown(now)),
+            DisplayMode::Pomodoro => digits_for_duration(self.current_pomodoro(now)),
         };
         if digits != self.digits {
             self.transition_to(digits, now);
@@ -703,6 +914,9 @@ mod tests {
             1,
             mode,
             countdown,
+            Duration::from_secs(1500),
+            Duration::from_secs(300),
+            true,
         )
     }
 
@@ -786,6 +1000,73 @@ mod tests {
         assert_eq!(app.hand_thickness, 5);
         app.cycle_hand_thickness();
         assert_eq!(app.hand_thickness, 1);
+    }
+
+    #[test]
+    fn bound_pomodoro_records_focus_then_completes_its_break() {
+        let mut app = test_app(DisplayMode::Clock, Duration::ZERO);
+        app.todo.begin_add();
+        for character in "write tests".chars() {
+            app.todo.push_char(character);
+        }
+        assert!(app.todo.submit_add());
+        let started = Instant::now();
+        assert!(app.start_pomodoro_for_selected(started));
+        assert_eq!(app.mode, DisplayMode::Pomodoro);
+        assert_eq!(app.pomodoro_task_text(), Some("write tests"));
+        assert_eq!(app.take_sound_cue(), Some(SoundCue::Start));
+
+        let focus_ended = started + Duration::from_secs(1501);
+        app.tick(Local::now(), focus_ended);
+        assert_eq!(app.formatted_time(), "00:05:00");
+        assert_eq!(app.pomodoro_phase(), PomodoroPhase::Break);
+        assert_eq!(app.todo.items()[0].pomodoros, 1);
+        assert!(app.take_todo_dirty());
+        assert!(!app.take_todo_dirty());
+        assert_eq!(app.take_sound_cue(), Some(SoundCue::Break));
+        assert_eq!(app.status_label(), "BREAK");
+        assert!(!app.paused);
+
+        app.tick(Local::now(), focus_ended + Duration::from_secs(301));
+        assert_eq!(app.formatted_time(), "00:00:00");
+        assert_eq!(app.pomodoro_phase(), PomodoroPhase::Finished);
+        assert_eq!(app.take_sound_cue(), Some(SoundCue::Finish));
+        assert_eq!(app.status_label(), "COMPLETE");
+        assert!(app.paused);
+    }
+
+    #[test]
+    fn bound_todo_cannot_be_deleted_during_a_pomodoro() {
+        let mut app = test_app(DisplayMode::Clock, Duration::ZERO);
+        app.todo.begin_add();
+        app.todo.push_char('x');
+        assert!(app.todo.submit_add());
+        assert!(app.start_pomodoro_for_selected(Instant::now()));
+        assert!(!app.delete_selected_todo());
+        assert_eq!(app.todo.items().len(), 1);
+        assert_eq!(
+            app.todo_notice(),
+            Some("Running Pomodoro protects this task · x close, Space pause, then delete")
+        );
+    }
+
+    #[test]
+    fn paused_pomodoro_allows_deleting_and_unbinds_its_todo() {
+        let mut app = test_app(DisplayMode::Clock, Duration::ZERO);
+        app.todo.begin_add();
+        for character in "paused task".chars() {
+            app.todo.push_char(character);
+        }
+        assert!(app.todo.submit_add());
+        let now = Instant::now();
+        assert!(app.start_pomodoro_for_selected(now));
+
+        app.toggle_pause(Local::now(), now + Duration::from_secs(1));
+        assert!(app.paused);
+        assert!(app.delete_selected_todo());
+        assert!(app.todo.items().is_empty());
+        assert!(app.pomodoro_task_text().is_none());
+        assert!(app.todo_notice().is_none());
     }
 
     #[test]
